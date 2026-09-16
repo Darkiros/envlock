@@ -149,7 +149,8 @@ const (
 	esSystemRequired  = 0x00000001
 	esDisplayRequired = 0x00000002
 
-	llkhfAltDown = 0x20
+	llkhfExtended = 0x01
+	llkhfAltDown  = 0x20
 
 	vkTab     = 0x09
 	vkEscape  = 0x1B
@@ -206,10 +207,17 @@ func shouldBlock(kb *kbdllhookstruct) bool {
 	switch {
 	case vk == vkLWin || vk == vkRWin: // touche Windows
 		return true
-	case vk == vkMenu || vk == vkLMenu || vk == vkRMenu:
-		// Alt seul : sans ça, un appui/relâchement d'Alt met la fenêtre en
-		// "mode menu" et l'Espace suivant (non modifié, donc invisible pour les
-		// règles Alt+X ci-dessous) ouvre le menu système -> "Fermer".
+	case vk == vkLMenu || (vk == vkMenu && kb.Flags&llkhfExtended == 0):
+		// Alt GAUCHE seule : sans ça, un appui/relâchement d'Alt met la fenêtre
+		// en "mode menu" et l'Espace suivant (non modifié, donc invisible pour
+		// les règles Alt+X ci-dessous) ouvre le menu système -> "Fermer".
+		//
+		// On ne bloque JAMAIS Alt droite (VK_RMENU, flag étendu) : c'est AltGr,
+		// indispensable pour saisir @ # { } [ ] \ | € ~ ^ sur un clavier AZERTY
+		// — donc pour taper le mot de passe. Le mode menu déclenché par AltGr
+		// est de toute façon impossible (Windows n'émet pas de WM_SYSKEY* quand
+		// Ctrl est enfoncé, et AltGr = Ctrl+Alt), et la window proc de
+		// verrouillage avale SC_KEYMENU en dernier rempart.
 		return true
 	case vk == vkF10: // F10 seul : même effet qu'Alt (mode menu)
 		return true
