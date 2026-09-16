@@ -254,6 +254,11 @@
       else if (e.key === "Enter" && carte) { tryUnlock(); e.preventDefault(); }
       else if (e.key === "Escape" && carte) { hidePwCard(); }
     });
+
+    // Aucun menu contextuel WebView pendant le verrouillage.
+    document.addEventListener("contextmenu", (e) => {
+      if ($("lock").classList.contains("active")) e.preventDefault();
+    });
   }
 
   ready(async () => {

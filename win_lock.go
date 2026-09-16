@@ -35,6 +35,7 @@ var (
 	pSetWindowLongPtrW    = user32.NewProc("SetWindowLongPtrW")
 	pGetWindowLongPtrW    = user32.NewProc("GetWindowLongPtrW")
 	pCallWindowProcW      = user32.NewProc("CallWindowProcW")
+	pKeybdEvent           = user32.NewProc("keybd_event")
 	pSetThreadExecutionSt = kernel32.NewProc("SetThreadExecutionState")
 	pGetCurrentThreadId   = kernel32.NewProc("GetCurrentThreadId")
 )
@@ -42,6 +43,40 @@ var (
 const (
 	gwlpWndProc         = ^uintptr(3) // GWLP_WNDPROC (-4)
 	wmWindowPosChanging = 0x0046
+
+	wmClose         = 0x0010
+	wmSysKeyDown    = 0x0104
+	wmSysKeyUp      = 0x0105
+	wmSysChar       = 0x0106
+	wmSysCommand    = 0x0112
+	wmInitMenu      = 0x0116
+	wmInitMenuPopup = 0x0117
+	wmContextMenu   = 0x007B
+	wmNCRButtonDown = 0x00A4
+	wmNCRButtonUp   = 0x00A5
+
+	// WM_SYSCOMMAND : les 4 bits de poids faible sont réservés à Windows,
+	// il faut donc masquer wParam avec 0xFFF0 avant comparaison.
+	scSize         = 0xF000
+	scMove         = 0xF010
+	scMinimize     = 0xF020
+	scMaximize     = 0xF030
+	scNextWindow   = 0xF040
+	scPrevWindow   = 0xF050
+	scClose        = 0xF060
+	scVScroll      = 0xF070
+	scHScroll      = 0xF080
+	scMouseMenu    = 0xF090
+	scKeyMenu      = 0xF100
+	scRestore      = 0xF120
+	scTaskList     = 0xF130
+	scScreenSave   = 0xF140
+	scHotkey       = 0xF150
+	scDefault      = 0xF160
+	scMonitorPower = 0xF170
+	scContextHelp  = 0xF180
+
+	keyEventKeyUp = 0x0002
 )
 
 type windowPos struct {
@@ -54,12 +89,40 @@ type windowPos struct {
 // origWndProc : window proc d'origine de la fenêtre Wails (restaurée au unlock).
 var origWndProc uintptr
 
-// lockWndProc refuse tout déplacement/redimensionnement de la fenêtre pendant
-// le verrouillage (WM_WINDOWPOSCHANGING -> on force SWP_NOMOVE|SWP_NOSIZE).
+// lockWndProc verrouille la fenêtre pendant le blocage :
+//   - refuse tout déplacement/redimensionnement (WM_WINDOWPOSCHANGING) ;
+//   - interdit le menu système et toute commande de fermeture/réduction.
+//
+// Le menu système est la voie de contournement principale : un simple appui
+// sur Alt (ou F10) fait passer la fenêtre en "mode menu", puis Espace ouvre le
+// menu Restaurer/Déplacer/.../Fermer — sans jamais produire de combinaison
+// Alt+Espace que le hook clavier pourrait reconnaître.
 var lockWndProcPtr = syscall.NewCallback(func(hwnd, umsg, wparam, lparam uintptr) uintptr {
-	if umsg == wmWindowPosChanging {
+	switch umsg {
+	case wmWindowPosChanging:
 		wp := (*windowPos)(unsafe.Pointer(lparam))
 		wp.Flags |= swpNoMove | swpNoSize
+
+	case wmSysCommand:
+		switch wparam & 0xFFF0 {
+		case scClose, scKeyMenu, scMouseMenu, scMove, scSize,
+			scMinimize, scMaximize, scRestore, scNextWindow, scPrevWindow,
+			scTaskList, scScreenSave, scMonitorPower, scHotkey, scContextHelp:
+			return 0 // commande avalée
+		}
+
+	case wmInitMenu, wmInitMenuPopup, wmContextMenu, wmNCRButtonDown, wmNCRButtonUp:
+		return 0 // aucun menu (système ou contextuel) ne doit s'ouvrir
+
+	case wmSysKeyDown, wmSysKeyUp, wmSysChar:
+		// Alt / F10 seuls déclenchent l'entrée en mode menu : on les avale.
+		switch wparam {
+		case vkMenu, vkLMenu, vkRMenu, vkF10:
+			return 0
+		}
+
+	case wmClose:
+		return 0 // la fenêtre ne peut pas être fermée tant que c'est verrouillé
 	}
 	r, _, _ := pCallWindowProcW.Call(origWndProc, hwnd, umsg, wparam, lparam)
 	return r
@@ -95,8 +158,12 @@ const (
 	vkRWin    = 0x5C
 	vkApps    = 0x5D
 	vkF4      = 0x73
+	vkF10     = 0x79
 	vkControl = 0x11
 	vkShift   = 0x10
+	vkMenu    = 0x12 // Alt
+	vkLMenu   = 0xA4
+	vkRMenu   = 0xA5
 )
 
 var (
@@ -138,6 +205,13 @@ func shouldBlock(kb *kbdllhookstruct) bool {
 
 	switch {
 	case vk == vkLWin || vk == vkRWin: // touche Windows
+		return true
+	case vk == vkMenu || vk == vkLMenu || vk == vkRMenu:
+		// Alt seul : sans ça, un appui/relâchement d'Alt met la fenêtre en
+		// "mode menu" et l'Espace suivant (non modifié, donc invisible pour les
+		// règles Alt+X ci-dessous) ouvre le menu système -> "Fermer".
+		return true
+	case vk == vkF10: // F10 seul : même effet qu'Alt (mode menu)
 		return true
 	case vk == vkApps: // menu contextuel
 		return true
@@ -343,6 +417,7 @@ func (l *Locker) doExit() {
 		pUnhookWindowsHookEx.Call(l.hook)
 		l.hook = 0
 	}
+	releaseAltKeys() // évite un Alt "collé" si la touche était tenue au lock
 	if l.hwnd != 0 {
 		w := l.prev.Right - l.prev.Left
 		h := l.prev.Bottom - l.prev.Top
@@ -367,6 +442,16 @@ func (l *Locker) doExit() {
 	}
 	if l.exitDone != nil {
 		close(l.exitDone)
+	}
+}
+
+// releaseAltKeys synthétise un relâchement d'Alt. Si Alt était physiquement
+// enfoncée au moment du verrouillage, son keydown est passé avant le hook mais
+// son keyup a été avalé : Windows croirait Alt toujours enfoncée après le
+// déverrouillage.
+func releaseAltKeys() {
+	for _, vk := range []uintptr{vkMenu, vkLMenu, vkRMenu} {
+		pKeybdEvent.Call(vk, 0, keyEventKeyUp, 0)
 	}
 }
 
