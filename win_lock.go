@@ -151,6 +151,7 @@ const (
 
 	llkhfExtended = 0x01
 	llkhfAltDown  = 0x20
+	llkhfUp       = 0x80
 
 	vkTab     = 0x09
 	vkEscape  = 0x1B
@@ -198,11 +199,34 @@ func isDown(vk int) bool {
 	return r&0x8000 != 0
 }
 
+// isModifierKey : touches dont l'état "enfoncé" est mémorisé par Windows et
+// modifie silencieusement toutes les frappes suivantes.
+func isModifierKey(vk uint32) bool {
+	switch vk {
+	case vkMenu, vkLMenu, vkRMenu, vkLWin, vkRWin:
+		return true
+	}
+	return false
+}
+
 func shouldBlock(kb *kbdllhookstruct) bool {
 	vk := kb.VkCode
 	alt := kb.Flags&llkhfAltDown != 0
 	ctrl := isDown(vkControl)
 	shift := isDown(vkShift)
+
+	// Un RELÂCHEMENT de modificateur n'est jamais avalé. Avaler le key-up
+	// laisse la touche enfoncée du point de vue de Windows, ce qui arrive
+	// systématiquement avec le raccourci Ctrl+Alt+L : le hook s'installe
+	// pendant que Alt est encore tenue, puis son relâchement est bloqué —
+	// Alt reste "collée" et plus rien ne se tape (seul Ctrl+Alt+Suppr, qui
+	// passe par le bureau sécurisé, remet l'état à plat).
+	//
+	// Ne bloquer que le key-DOWN suffit : la combinaison ne se forme jamais,
+	// et un key-up orphelin (dont le key-down a été avalé) est sans effet.
+	if kb.Flags&llkhfUp != 0 && isModifierKey(vk) {
+		return false
+	}
 
 	switch {
 	case vk == vkLWin || vk == vkRWin: // touche Windows
@@ -408,6 +432,11 @@ func (l *Locker) doEnter() {
 		origWndProc, _, _ = pGetWindowLongPtrW.Call(l.hwnd, gwlpWndProc)
 		pSetWindowLongPtrW.Call(l.hwnd, gwlpWndProc, lockWndProcPtr)
 	}
+	// Le raccourci de verrouillage (Ctrl+Alt+L) tient des modificateurs
+	// enfoncés au moment où le hook s'installe : on repart d'un clavier propre.
+	// Après la pose de lockWndProc, qui avale le SC_KEYMENU que ce relâchement
+	// synthétique déclencherait.
+	releaseStickyModifiers()
 	forceFocus(l.hwnd) // focus clavier immédiat (sinon il faut cliquer)
 	l.startWatch()
 }
@@ -425,7 +454,7 @@ func (l *Locker) doExit() {
 		pUnhookWindowsHookEx.Call(l.hook)
 		l.hook = 0
 	}
-	releaseAltKeys() // évite un Alt "collé" si la touche était tenue au lock
+	releaseStickyModifiers()
 	if l.hwnd != 0 {
 		w := l.prev.Right - l.prev.Left
 		h := l.prev.Bottom - l.prev.Top
@@ -453,12 +482,12 @@ func (l *Locker) doExit() {
 	}
 }
 
-// releaseAltKeys synthétise un relâchement d'Alt. Si Alt était physiquement
-// enfoncée au moment du verrouillage, son keydown est passé avant le hook mais
-// son keyup a été avalé : Windows croirait Alt toujours enfoncée après le
-// déverrouillage.
-func releaseAltKeys() {
-	for _, vk := range []uintptr{vkMenu, vkLMenu, vkRMenu} {
+// releaseStickyModifiers synthétise le relâchement des modificateurs. Appelé à
+// l'entrée du verrouillage, il repart d'un état propre même si le raccourci
+// (Ctrl+Alt+L par défaut) laisse Alt enfoncée; appelé à la sortie, il garantit
+// qu'aucune touche ne reste collée pour l'application suivante.
+func releaseStickyModifiers() {
+	for _, vk := range []uintptr{vkMenu, vkLMenu, vkRMenu, vkLWin, vkRWin} {
 		pKeybdEvent.Call(vk, 0, keyEventKeyUp, 0)
 	}
 }
